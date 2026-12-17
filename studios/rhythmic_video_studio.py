@@ -925,10 +925,30 @@ class VideoStudioState:
       const wfCanvas = document.createElement("canvas");
       const wfCtx = wfCanvas.getContext("2d");
 
+      function cueZ(cue, t) {{
+        const base = Number(cue.z_index || 0);
+        const mm = cue.motion_mode || "static";
+        if ((mm === "path" || mm === "path_drift") && cue.path && cue.path.length) {{
+          const pts = [...cue.path].sort((a, b) => Number(a.t) - Number(b.t));
+          const gz = (p) => (p.z !== undefined && p.z !== null) ? Number(p.z) : base;
+          if (pts.length === 1 || t <= pts[0].t) return gz(pts[0]);
+          if (t >= pts[pts.length - 1].t) return gz(pts[pts.length - 1]);
+          for (let i = 0; i < pts.length - 1; i++) {{
+            if (t >= pts[i].t && t <= pts[i + 1].t) {{
+              const su = (t - pts[i].t) / Math.max(1e-6, pts[i + 1].t - pts[i].t);
+              return gz(pts[i]) + (gz(pts[i + 1]) - gz(pts[i])) * su;
+            }}
+          }}
+        }}
+        return base;
+      }}
+
       function drawAt(t) {{
         ctx.clearRect(0, 0, W, H);
         const refW = H >= W ? 1080 : 1920;
-        for (const cue of CUES) {{
+        const ordered = CUES.map((c, idx) => ({{ c, idx, z: cueZ(c, t) }}))
+          .sort((a, b) => (a.z - b.z) || (a.idx - b.idx));
+        for (const {{ c: cue }} of ordered) {{
           if (t < cue.start || t > cue.end) continue;
           const segInfo = resolveSegFx(cue, t);
           const sfx = segInfo.fx || {{}};
@@ -1320,8 +1340,12 @@ HTML_PAGE = r"""<!doctype html>
       <div class="card-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <span class="card-title" id="waveCardTitle">2. Wave over Waveform</span>
+          <select id="waveScopeSel" onchange="setWaveScope(this.value)" title="Choose whether Section 2 focuses on the Whole Cue (Base Look), the Selected Keyframe Segment, or the Full Timeline" style="font-size:11px;padding:3px 7px;border-color:#00f0ff;color:#00f0ff;background:#0b1322;font-weight:700;">
+            <option value="cue">🎯 Whole Cue (Base Look)</option>
+            <option value="segment">✂️ Selected Segment</option>
+            <option value="full">🌐 Full Timeline</option>
+          </select>
           <div id="waveModeTabs" class="aspect-grp"></div>
-          <button id="btnWaveScope" class="active" onclick="toggleWaveScope()" title="Zoom waveform to the selected text/image cue only, or view the full timeline" style="border-color:#00f0ff;color:#00f0ff;">🎯 Selected Cue Only</button>
           <button id="btnWaveSelect" onclick="toggleWaveSelectTool()" title="Drag across the waveform to select a time range (or Shift+Drag anytime)" style="border-color:#facc15;color:#fde047;">⬚ Select Range</button>
           <span id="waveRangeBadge" style="display:none;align-items:center;gap:6px;background:rgba(250,204,21,0.16);border:1px solid #facc15;border-radius:99px;padding:2px 8px;font-size:11px;color:#fde047;font-family:ui-monospace,monospace;">
             <span id="waveRangeTxt">0.00s → 1.00s</span>
@@ -1769,12 +1793,32 @@ function cueRotJS(cue, t) {
 const wfCanvasJS = document.createElement("canvas");
 const wfCtxJS = wfCanvasJS.getContext("2d");
 
+function cueZJS(cue, t) {
+  const base = Number(cue.z_index || 0);
+  const mm = cue.motion_mode || "static";
+  if ((mm === "path" || mm === "path_drift") && cue.path && cue.path.length) {
+    const pts = [...cue.path].sort((a, b) => Number(a.t) - Number(b.t));
+    const gz = (p) => (p.z !== undefined && p.z !== null) ? Number(p.z) : base;
+    if (pts.length === 1 || t <= pts[0].t) return gz(pts[0]);
+    if (t >= pts[pts.length - 1].t) return gz(pts[pts.length - 1]);
+    for (let i = 0; i < pts.length - 1; i++) {
+      if (t >= pts[i].t && t <= pts[i + 1].t) {
+        const su = (t - pts[i].t) / Math.max(1e-6, pts[i + 1].t - pts[i].t);
+        return gz(pts[i]) + (gz(pts[i + 1]) - gz(pts[i])) * su;
+      }
+    }
+  }
+  return base;
+}
+
 function drawOverlay(t) {
   const W = ovCanvas.width, H = ovCanvas.height;
   ovCtx.clearRect(0, 0, W, H);
   lastCueBoxes = {};
   const refW = H >= W ? 1080 : 1920;
-  for (const cue of STATE.cues) {
+  const ordered = STATE.cues.map((c, idx) => ({ c, idx, z: cueZJS(c, t) }))
+    .sort((a, b) => (a.z - b.z) || (a.idx - b.idx));
+  for (const { c: cue } of ordered) {
     if (t < cue.start || t > cue.end) continue;
     const segInfo = resolveSegFxJS(cue, t);
     const sfx = segInfo.fx || {};
@@ -2255,8 +2299,8 @@ slipWrap.addEventListener("pointermove", (e) => {
 slipWrap.addEventListener("pointerup", () => { slipDragging = false; slipWrap.style.cursor = "grab"; });
 
 // --- Waveform + Per-Cue Neon / Transparency / Disintegrate Wave Editor ---
-let waveMode = "neon"; // "neon" | "opacity" | "disint"
-let waveFocusCue = true; // Zoom waveform to selected cue lifecycle by default
+let waveMode = "none"; // "none" | "neon" | "flash" | "opacity" | "disint"
+let waveScope = "cue"; // "cue" (Whole Cue / Base Look) | "segment" (Selected KF Segment) | "full" (Full Timeline)
 let selectedSegIdx = 0;
 let activeCurveShape = "wave";
 let globalFreqHz = 5.0;
@@ -2268,25 +2312,29 @@ let hoverPtIdx = -1;
 
 function getWaveView() {
   const D = Math.max(0.5, Number(STATE?.duration || 10));
-  const c = waveFocusCue ? getSel() : null;
-  if (c) {
-    const t0 = Math.max(0, Number(c.start || 0));
-    const t1 = Math.min(D, Math.max(t0 + 0.25, Number(c.end || D)));
-    return { t0, t1, span: Math.max(0.25, t1 - t0), scoped: true, cue: c };
+  const c = getSel();
+  if (c && waveScope === "segment") {
+    const segs = getCueSegments(c);
+    const seg = segs[selectedSegIdx] || segs[0];
+    if (seg) {
+      const t0 = Math.max(0, Number(seg.t0));
+      const t1 = Math.min(D, Math.max(t0 + 0.1, Number(seg.t1)));
+      return { t0, t1, span: Math.max(0.1, t1 - t0), scoped: true, scope: "segment", cue: c, seg };
+    }
   }
-  return { t0: 0, t1: D, span: D, scoped: false, cue: null };
+  if (c && waveScope === "cue") {
+    const t0 = Math.max(0, Number(c.start || 0));
+    const t1 = Math.min(D, Math.max(t0 + 0.15, Number(c.end || D)));
+    return { t0, t1, span: Math.max(0.15, t1 - t0), scoped: true, scope: "cue", cue: c, seg: null };
+  }
+  return { t0: 0, t1: D, span: D, scoped: false, scope: "full", cue: c, seg: null };
 }
 
-function toggleWaveScope() {
-  waveFocusCue = !waveFocusCue;
+function setWaveScope(sc) {
+  waveScope = (sc === "segment" || sc === "full") ? sc : "cue";
   clearWaveRange();
-  const b = document.getElementById("btnWaveScope");
-  if (b) {
-    b.textContent = waveFocusCue ? "🎯 Selected Cue Only" : "🌐 Full Timeline";
-    b.style.background = waveFocusCue ? "rgba(0,240,255,0.16)" : "";
-    b.style.color = waveFocusCue ? "#00f0ff" : "#cbd5e1";
-    b.style.borderColor = waveFocusCue ? "#00f0ff" : "#334155";
-  }
+  const sel = document.getElementById("waveScopeSel");
+  if (sel) sel.value = waveScope;
   drawWave();
 }
 
@@ -2370,29 +2418,35 @@ function updateWaveTargetLabel() {
   const lbl = document.getElementById("waveTargetLbl");
   if (!lbl) return;
   const c = getSel();
-  const cName = c ? `"${(c.text || c.image_name || "cue").replace(/\\n|\n/g, " ").slice(0, 18)}" (${Number(c.start).toFixed(1)}–${Number(c.end).toFixed(1)}s)` : "No cue selected";
-  const b = document.getElementById("btnWaveScope");
-  if (b) {
-    b.textContent = (waveFocusCue && c) ? "🎯 Selected Cue Only" : "🌐 Full Timeline";
-    b.style.background = (waveFocusCue && c) ? "rgba(0,240,255,0.16)" : "";
-    b.style.color = (waveFocusCue && c) ? "#00f0ff" : "#cbd5e1";
-    b.style.borderColor = (waveFocusCue && c) ? "#00f0ff" : "#334155";
+  const view = getWaveView();
+  const selEl = document.getElementById("waveScopeSel");
+  if (selEl) {
+    selEl.value = waveScope;
+    const segOpt = selEl.querySelector('option[value="segment"]');
+    if (segOpt && c) {
+      const segs = getCueSegments(c);
+      const sg = segs[selectedSegIdx] || segs[0];
+      segOpt.textContent = sg ? `✂️ Segment (${sg.label})` : "✂️ Selected Segment";
+    }
   }
+  const scopeTag = view.scope === "segment" && view.seg
+    ? `${view.seg.label} (${view.t0.toFixed(2)}–${view.t1.toFixed(2)}s)`
+    : (c ? `"${(c.text || c.image_name || "cue").replace(/\\n|\n/g, " ").slice(0, 18)}" (${Number(c.start).toFixed(1)}–${Number(c.end).toFixed(1)}s)` : "No cue selected");
   if (waveMode === "none") {
     lbl.style.color = "#94a3b8";
-    lbl.textContent = c ? `${cName} · Check an effect below to edit its wave` : "Select a text or image cue below";
+    lbl.textContent = c ? `${scopeTag} · Check an effect below to edit its wave` : "Select a text or image cue below";
   } else if (waveMode === "neon") {
     lbl.style.color = "#ff85c0";
-    lbl.textContent = `Neon Glow · ${cName} · Shift+Drag Range`;
+    lbl.textContent = `Neon Glow · ${scopeTag}`;
   } else if (waveMode === "flash") {
     lbl.style.color = "#facc15";
-    lbl.textContent = `White Flash · ${cName} · Shift+Drag Range`;
+    lbl.textContent = `White Flash · ${scopeTag}`;
   } else if (waveMode === "opacity") {
     lbl.style.color = "#c084fc";
-    lbl.textContent = `Transparency · ${cName} · Shift+Drag Range`;
+    lbl.textContent = `Transparency · ${scopeTag}`;
   } else {
     lbl.style.color = "#fb923c";
-    lbl.textContent = `Disintegrate (0%=Solid, 100%=Gone) · ${cName}`;
+    lbl.textContent = `Disintegrate (0%=Solid, 100%=Gone) · ${scopeTag}`;
   }
 }
 
@@ -2625,15 +2679,25 @@ function drawWave() {
     waveCtx.fillStyle = "#fff"; waveCtx.font = "bold 10px Inter,sans-serif";
     waveCtx.fillText((c.text || c.image_name || "cue").replace(/\\n|\n/g, " ").slice(0, 28), x0 + 4, 16);
   }
-  // Active automation curve (only drawn when an effect is active!)
-  const pts = getActiveWavePts(false) || [];
+  // Active automation curve — strictly clipped to selected cue/segment lifespan!
+  const ptsRaw = getActiveWavePts(false) || [];
+  const clipT0 = view.scope === "segment" ? view.t0 : (view.cue ? Number(view.cue.start || 0) : view.t0);
+  const clipT1 = view.scope === "segment" ? view.t1 : (view.cue ? Number(view.cue.end || STATE.duration) : view.t1);
+  const clipX0 = Math.max(0, xOf(clipT0));
+  const clipX1 = Math.min(W, xOf(clipT1));
+  const pts = ptsRaw;
   const isOp = waveMode === "opacity";
   const isDis = waveMode === "disint";
   const isFl = waveMode === "flash";
   const fillCol = isDis ? "rgba(251,146,60,0.22)" : (isOp ? "rgba(192,132,252,0.20)" : (isFl ? "rgba(250,204,21,0.20)" : "rgba(255,45,149,0.18)"));
   const lineCol = isDis ? "#fb923c" : (isOp ? "#c084fc" : (isFl ? "#facc15" : "#ff2d95"));
   const dotCol  = isDis ? "#fed7aa" : (isOp ? "#e9d5ff" : (isFl ? "#fef08a" : "#ff85c0"));
-  if (pts.length >= 2) {
+  if (pts.length >= 2 && clipX1 > clipX0) {
+    waveCtx.save();
+    waveCtx.beginPath();
+    waveCtx.rect(clipX0, padT - 4, clipX1 - clipX0, innerH + 8);
+    waveCtx.clip();
+
     waveCtx.beginPath();
     waveCtx.moveTo(xOf(pts[0].t), H - padB);
     for (const p of pts) waveCtx.lineTo(xOf(p.t), yOf(p.v));
@@ -2648,7 +2712,10 @@ function drawWave() {
       if (i === 0) waveCtx.moveTo(x, y); else waveCtx.lineTo(x, y);
     }
     waveCtx.strokeStyle = lineCol; waveCtx.lineWidth = 2.5; waveCtx.stroke();
+    waveCtx.restore();
+
     for (let i = 0; i < pts.length; i++) {
+      if (pts[i].t < clipT0 - 0.005 || pts[i].t > clipT1 + 0.005) continue;
       const pxDot = xOf(pts[i].t), pyDot = yOf(pts[i].v);
       if (pxDot < -12 || pxDot > W + 12) continue;
       const isHot = (i === dragPtIdx || i === hoverPtIdx);
@@ -3003,12 +3070,13 @@ function renderCues(chipsOnly) {
         </div>
       </div>
       ${selPt ? `
-      <div style="display:grid;grid-template-columns:repeat(5,1fr) auto;gap:8px;align-items:end;padding-top:6px;border-top:1px solid #1e263b;">
+      <div style="display:grid;grid-template-columns:repeat(6,1fr) auto;gap:8px;align-items:end;padding-top:6px;border-top:1px solid #1e263b;">
         <div class="field"><label>KF #${selectedPathIdx+1} Time (s)</label><input type="number" step="0.05" value="${selPt.t}" onchange="updatePathKeyField(${selectedPathIdx},'t',this.value);renderCues();" /></div>
         <div class="field"><label>X (%)</label><input type="number" step="1" min="0" max="100" value="${selPt.x}" oninput="updatePathKeyField(${selectedPathIdx},'x',this.value)" /></div>
         <div class="field"><label>Y (%)</label><input type="number" step="1" min="0" max="100" value="${selPt.y}" oninput="updatePathKeyField(${selectedPathIdx},'y',this.value)" /></div>
         <div class="field"><label>Size (${isImg?'%':'px'})</label><input type="number" step="1" value="${selPt.s ?? (isImg?(c.img_width_pct||34):(c.font_size||90))}" oninput="updatePathKeyField(${selectedPathIdx},'s',this.value)" /></div>
-        <div class="field"><label>Spin / Rot (°) <button style="padding:0 5px;font-size:10px;margin-left:3px;border-color:#00f0ff;color:#00f0ff;" onclick="updatePathKeyField(${selectedPathIdx},'r', (Number(${selPt.r ?? (c.rotation||0)})+360)); renderCues();">+360°</button></label><input type="number" step="15" value="${selPt.r ?? (c.rotation||0)}" oninput="updatePathKeyField(${selectedPathIdx},'r',this.value)" /></div>
+        <div class="field"><label>Spin (°) <button style="padding:0 5px;font-size:10px;margin-left:3px;border-color:#00f0ff;color:#00f0ff;" onclick="updatePathKeyField(${selectedPathIdx},'r', (Number(${selPt.r ?? (c.rotation||0)})+360)); renderCues();">+360°</button></label><input type="number" step="15" value="${selPt.r ?? (c.rotation||0)}" oninput="updatePathKeyField(${selectedPathIdx},'r',this.value)" /></div>
+        <div class="field"><label title="Layer depth at this keyframe (higher = in front, lower = behind)">Layer Z</label><input type="number" step="1" value="${selPt.z ?? (c.z_index||0)}" oninput="updatePathKeyField(${selectedPathIdx},'z',this.value)" /></div>
         <button class="danger" style="height:30px;padding:0 10px;" onclick="deletePathKey(${selectedPathIdx})">Remove #${selectedPathIdx+1}</button>
       </div>` : ""}
     </div>` : "";
@@ -3142,6 +3210,12 @@ function renderCues(chipsOnly) {
       </label>
       <button style="font-size:11px;padding:3px 8px;" onclick="copyCuePos()">Copy Pos</button>
       <button style="font-size:11px;padding:3px 8px;" onclick="pasteCuePos()">Paste Pos</button>
+      <span style="margin-left:6px;border-left:1px solid #263147;padding-left:8px;display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:#cbd5e1;" title="Layer Z-Order: higher values render in front, lower values pass behind other elements">
+        <b style="color:#f4eb76;">Z:</b>
+        <button style="font-size:10.5px;padding:2px 6px;" onclick="updCue('z_index', Number(getSel()?.z_index||0)-1); renderCues();" title="Send Behind (-1)">⬇ Back</button>
+        <input type="number" step="1" value="${Number(c.z_index || 0)}" style="width:48px;text-align:center;font-family:ui-monospace,monospace;" oninput="updCue('z_index', parseFloat(this.value)||0)" />
+        <button style="font-size:10.5px;padding:2px 6px;" onclick="updCue('z_index', Number(getSel()?.z_index||0)+1); renderCues();" title="Bring Forward (+1)">⬆ Front</button>
+      </span>
     </div>
     <div class="grid3" style="margin-bottom:8px;">
       <div class="field"><label>Start (s)</label><input type="number" step="0.05" value="${c.start}" oninput="updCue('start', parseFloat(this.value)||0)" /></div>
@@ -3373,6 +3447,43 @@ def make_handler(state: VideoStudioState):
                     "waveform": state.get_waveform(),
                     "next_comp_name": state.next_free_comp_name("text-fx"),
                 })
+            elif p == "/api/schema":
+                avail_imgs = sorted([f.name for f in state.images_dir.glob("*") if f.is_file()]) if state.images_dir.exists() else []
+                self.send_json(200, {
+                    "studio": "rhythmic_video_studio",
+                    "endpoints": {
+                        "GET /api/state": "Read full studio state (duration, bpm, cues, next_comp_name)",
+                        "GET /api/schema": "Read this agent-friendly schema + available images & fonts",
+                        "POST /api/save": "Replace & persist full studio state",
+                        "POST /api/cues/upsert": "Upsert a single cue by id (merges fields if id exists, appends if new) and persist",
+                        "POST /api/cues/delete": "Delete a cue by {id} and persist",
+                        "POST /api/export-hf-text": "Export transparent HyperFrames GSAP composition (auto-numbered, never overwrites)",
+                    },
+                    "cue_schema": {
+                        "id": "string (unique)",
+                        "kind": "'text' | 'image'",
+                        "text": "string (supports \\n for multiline)",
+                        "image_name": "filename inside images_dir (for kind='image')",
+                        "label_text": "optional grouped caption moving with image",
+                        "label_pos": "'above' | 'below'",
+                        "label_size": "number (px)",
+                        "start": "number (seconds)",
+                        "end": "number (seconds)",
+                        "x_pct": "number (0-100)",
+                        "y_pct": "number (0-100)",
+                        "z_index": "number (layer order: higher=front, lower=behind)",
+                        "motion_mode": "'static' | 'drift' | 'track' | 'track_drift' | 'path' | 'path_drift'",
+                        "path": "[{t, x, y, s?, r?, z?}] (Catmull-Rom contour keyframes with optional size s, spin r deg, depth z)",
+                        "neon_mode": "'none' | 'clean_shadow' | 'white_flash' | 'white_curve' | 'curve' | 'flash' | 'beat' | 'steady'",
+                        "seg_fx": "dict keyed by segment index ('0','1',...) -> {glow?, flash?, opacity?, fade?: 'none'|'in'|'out', disint?, disint_style?: 'ash'|'shatter'|'glitch', disint_dir?: 'right'|'left'|'up'|'explode', disint_mode?: 'auto'|'reverse'|'wave'}",
+                        "neon_curve": "[{t, v}] (per-cue 0..1)",
+                        "flash_curve": "[{t, v}] (per-cue 0..1)",
+                        "opacity_curve": "[{t, v}] (per-cue 0..1)",
+                        "disint_curve": "[{t, v}] (per-cue 0..1)",
+                    },
+                    "available_images": avail_imgs,
+                    "available_fonts": sorted(list(FONTS_MAP.keys())),
+                })
             elif p.startswith("/api/job/"):
                 self.send_json(200, state.jobs.get(p.split("/")[-1], {"status": "unknown"}))
             elif p == "/media/video" and state.video_path and state.video_path.exists():
@@ -3441,6 +3552,25 @@ def make_handler(state: VideoStudioState):
             payload = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
             if p == "/api/save":
                 self.send_json(200, state.save(payload))
+            elif p == "/api/cues/upsert":
+                cue = payload if isinstance(payload, dict) else {}
+                cid = str(cue.get("id") or f"cue-{uuid.uuid4().hex[:8]}")
+                cue["id"] = cid
+                with state.lock:
+                    idx = next((i for i, c in enumerate(state.cues) if c.get("id") == cid), None)
+                    if idx is not None:
+                        state.cues[idx] = {**state.cues[idx], **cue}
+                    else:
+                        state.cues.append(cue)
+                state.save({"cues": state.cues})
+                self.send_json(200, {"ok": True, "id": cid, "total_cues": len(state.cues)})
+            elif p == "/api/cues/delete":
+                cid = str(payload.get("id", ""))
+                with state.lock:
+                    before = len(state.cues)
+                    state.cues = [c for c in state.cues if c.get("id") != cid]
+                state.save({"cues": state.cues})
+                self.send_json(200, {"ok": True, "deleted": before - len(state.cues), "total_cues": len(state.cues)})
             elif p == "/api/export-hf-text":
                 try:
                     self.send_json(200, state.export_hf_text(payload))
